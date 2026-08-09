@@ -1,0 +1,6 @@
+{
+  "idioma_origen": "auto",
+  "idioma_destino": "es",
+  "formatos": ["txt", "ini", "cfg", "loc", "lang", "json", "csv", "tsv"],
+  "nota": "La interfaz permite establecer estas opciones sin editar este archivo."
+}

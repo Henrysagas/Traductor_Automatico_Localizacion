@@ -1,0 +1,5 @@
+source,target,case_sensitive
+Steam,Steam,true
+Workshop,Workshop,true
+Start,Iniciar,true
+Turns left,Turnos restantes,false
