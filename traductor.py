@@ -19,6 +19,7 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -29,6 +30,8 @@ TOKEN_RE = re.compile(
     r"(<[^>]+>|\\[nrt]|/[nrt]|\{[^{}]+\}|\[[A-Za-z_][^\]]*\]|"
     r"%\d*\$?[A-Za-z]|%[A-Za-z0-9_.-]+%|\$\{[^{}]+\}|https?://\S+)"
 )
+WARBAND_ROW_RE = re.compile(r"^[A-Za-z0-9_][^|,\t \"\r\n]*\|")
+WARBAND_TOKEN_RE = re.compile(r"\{|\}|\^+|\||" + TOKEN_RE.pattern)
 
 
 @dataclass(frozen=True)
@@ -38,10 +41,11 @@ class GlossaryTerm:
     case_sensitive: bool = False
 
 
-def read_text(path: Path) -> str:
+def read_text(path: Path, *, newline: str | None = None) -> str:
     for encoding in ("utf-8-sig", "utf-8", "cp1252"):
         try:
-            return path.read_text(encoding=encoding)
+            with path.open(encoding=encoding, newline=newline) as handle:
+                return handle.read()
         except UnicodeDecodeError:
             continue
     raise UnicodeError(f"No se pudo determinar la codificación de {path}")
@@ -61,25 +65,55 @@ def load_glossary(path: Path | None) -> list[GlossaryTerm]:
     return sorted(terms, key=lambda term: len(term.source), reverse=True)
 
 
-def protect(text: str, glossary: Iterable[GlossaryTerm]) -> tuple[str, list[str]]:
+def warband_token_spans(text: str) -> Iterable[tuple[int, int]]:
+    depth = 0
+    for match in WARBAND_TOKEN_RE.finditer(text):
+        token = match.group()
+        if token == "{":
+            if depth == 0:
+                start = match.start()
+            depth += 1
+        elif depth:
+            if token == "}":
+                depth -= 1
+                if depth == 0:
+                    yield start, match.end()
+        else:
+            yield match.span()
+    if depth:
+        yield start, len(text)
+
+
+def protect(text: str, glossary: Iterable[GlossaryTerm], *, warband: bool = False) -> tuple[str, list[str]]:
     replacements: list[str] = []
 
     def stash(value: str) -> str:
         index = len(replacements)
         replacements.append(value)
-        return f" ZXQ{index}QXZ "
+        marker = f"ZXQ{index}QXZ"
+        return marker if warband else f" {marker} "
 
-    text = TOKEN_RE.sub(lambda match: stash(match.group(0)), text)
+    if warband:
+        parts = []
+        end = 0
+        for start, stop in warband_token_spans(text):
+            parts.extend((text[end:start], stash(text[start:stop])))
+            end = stop
+        parts.append(text[end:])
+        text = "".join(parts)
+    else:
+        text = TOKEN_RE.sub(lambda match: stash(match.group(0)), text)
     for term in glossary:
         flags = 0 if term.case_sensitive else re.IGNORECASE
         text = re.sub(re.escape(term.source), lambda _match, value=term.target: stash(value), text, flags=flags)
     return text, replacements
 
 
-def restore(text: str, replacements: list[str]) -> str:
+def restore(text: str, replacements: list[str], *, warband: bool = False) -> str:
+    padding = "" if warband else r"\s*"
     for index, value in enumerate(replacements):
         text = re.sub(
-            rf"\s*ZXQ{index}QXZ\s*",
+            rf"{padding}ZXQ{index}QXZ{padding}",
             lambda _match, replacement=value: replacement,
             text,
             flags=re.IGNORECASE,
@@ -93,14 +127,15 @@ class GoogleTranslator:
         self.target_language = target_language
         self.delay = max(0.0, delay)
         self.glossary = glossary
-        self.cache: dict[str, str] = {}
+        self.cache: dict[tuple[str, bool], str] = {}
 
-    def translate(self, text: str, retries: int = 5) -> str:
+    def translate(self, text: str, retries: int = 5, *, warband: bool = False) -> str:
         if not text.strip() or not re.search(r"[A-Za-zÀ-ÿ\u4e00-\u9fff]", text):
             return text
-        if text in self.cache:
-            return self.cache[text]
-        protected, replacements = protect(text, self.glossary)
+        key = (text, warband)
+        if key in self.cache:
+            return self.cache[key]
+        protected, replacements = protect(text, self.glossary, warband=warband)
         query = urllib.parse.urlencode({
             "client": "gtx", "sl": self.source_language,
             "tl": self.target_language, "dt": "t", "q": protected,
@@ -113,8 +148,11 @@ class GoogleTranslator:
                 with urllib.request.urlopen(request, timeout=45) as response:
                     payload = json.loads(response.read().decode("utf-8"))
                 translated = "".join(part[0] for part in payload[0] if part[0])
-                result = html.unescape(restore(translated, replacements)).strip()
-                self.cache[text] = result
+                if warband:
+                    result = restore(html.unescape(translated), replacements, warband=True).strip()
+                else:
+                    result = html.unescape(restore(translated, replacements)).strip()
+                self.cache[key] = result
                 time.sleep(self.delay)
                 return result
             except Exception as error:  # network endpoint can fail temporarily
@@ -158,9 +196,34 @@ def translate_json_value(value, translator: GoogleTranslator):
     return value
 
 
+def translate_warband(text: str, translator: GoogleTranslator) -> str:
+    output = []
+    for line_number, line in enumerate(StringIO(text, newline=""), 1):
+        content = line.rstrip("\r\n")
+        key, separator, value = content.partition("|")
+        if not separator or not value.strip() or content.lstrip().startswith(COMMENT_PREFIXES):
+            output.append(line)
+            continue
+        body = value.strip()
+        translated = translator.translate(body, warband=True)
+        markers = [body[start:end] for start, end in warband_token_spans(body)]
+        translated_markers = [translated[start:end] for start, end in warband_token_spans(translated)]
+        if "\n" in translated or "\r" in translated or markers != translated_markers:
+            raise ValueError(f"La línea {line_number} de Warband tiene saltos o marcadores modificados")
+        start = len(key) + len(separator) + len(value) - len(value.lstrip())
+        output.append(line[:start] + translated + line[start + len(body):])
+    return "".join(output)
+
+
 def translate_table(path: Path, translator: GoogleTranslator, translate_first_column: bool) -> str:
+    text = read_text(path, newline="")
+    if path.suffix.lower() == ".csv":
+        first_row = next((line.lstrip() for line in text.splitlines()
+                          if line.strip() and not line.lstrip().startswith(COMMENT_PREFIXES)), "")
+        if WARBAND_ROW_RE.match(first_row):
+            return translate_warband(text, translator)
     delimiter = "\t" if path.suffix.lower() == ".tsv" else ","
-    rows = list(csv.reader(read_text(path).splitlines(), delimiter=delimiter))
+    rows = list(csv.reader(text.splitlines(), delimiter=delimiter))
     rendered: list[list[str]] = []
     for row_index, row in enumerate(rows):
         new_row = []
@@ -168,7 +231,6 @@ def translate_table(path: Path, translator: GoogleTranslator, translate_first_co
             should_translate = row_index > 0 and (translate_first_column or column_index > 0)
             new_row.append(translator.translate(cell) if should_translate else cell)
         rendered.append(new_row)
-    from io import StringIO
     buffer = StringIO(newline="")
     csv.writer(buffer, delimiter=delimiter, lineterminator="\n").writerows(rendered)
     return buffer.getvalue()
@@ -188,14 +250,14 @@ def validate_keyvalue(source: str, target: str) -> None:
 
 def translate_file(source: Path, destination: Path, translator: GoogleTranslator,
                    translate_first_column: bool = False) -> None:
-    original = read_text(source)
     suffix = source.suffix.lower()
     if suffix == ".json":
-        data = json.loads(original)
+        data = json.loads(read_text(source))
         translated = json.dumps(translate_json_value(data, translator), ensure_ascii=False, indent=2) + "\n"
     elif suffix in {".csv", ".tsv"}:
         translated = translate_table(source, translator, translate_first_column)
     else:
+        original = read_text(source)
         mode = detect_line_mode(original)
         translated = translate_line_file(original, translator, mode)
         if mode == "keyvalue":

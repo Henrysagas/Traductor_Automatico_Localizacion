@@ -17,9 +17,16 @@ La herramienta utiliza Google Translate mediante Internet. Solo debes emplearla 
 - `clave=texto`: `.txt`, `.ini`, `.cfg`, `.loc` y `.lang`. Traduce únicamente el valor y conserva la clave.
 - JSON: traduce valores de texto y conserva las propiedades.
 - CSV/TSV: conserva la cabecera y, por defecto, la primera columna como identificador. Las comas dentro de una celda entrecomillada no se interpretan como columnas nuevas.
+- CSV de Mount & Blade: Warband: detecta automáticamente las filas `clave|texto` y traduce el texto desde la primera fila.
 - Texto plano: traduce las líneas completas.
 
 Los archivos se guardan en UTF-8. La carpeta original nunca se modifica. Por defecto se omiten los archivos que ya existen en la salida, lo que permite continuar un trabajo interrumpido.
+
+## Mount & Blade: Warband
+
+Selecciona como origen la carpeta que contiene los CSV del idioma original, por ejemplo `Modules\Native\languages\en` o `new_language` si los has exportado desde el juego. Elige una carpeta de salida distinta e indica `es` como idioma de destino.
+
+Los CSV conservan sus nombres, claves, variables como `{playername}`, las expresiones condicionales completas y los saltos `^` o `^^`. Copia los archivos del módulo a `Modules\<mod>\languages\es`. Los archivos de interfaz general del juego van en `languages\es` dentro de la carpeta principal de Warband.
 
 ## Glosario
 
